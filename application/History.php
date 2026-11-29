@@ -4,6 +4,8 @@ namespace Shaarli;
 
 use DateTime;
 use Exception;
+use malkusch\lock\exception\LockAcquireException;
+use malkusch\lock\mutex\Mutex;
 use Shaarli\Bookmark\Bookmark;
 use Shaarli\Helper\FileUtils;
 
@@ -70,19 +72,26 @@ class History
     protected $retentionTime = 2678400;
 
     /**
+     * @var Mutex|null Mutex used to synchronize history updates with datastore writes.
+     */
+    protected $mutex;
+
+    /**
      * History constructor.
      *
-     * @param string $historyFilePath History file path.
-     * @param int    $retentionTime   History content retention time in seconds.
+     * @param string     $historyFilePath History file path.
+     * @param int        $retentionTime   History content retention time in seconds.
+     * @param Mutex|null $mutex           Mutex used to synchronize history updates with datastore writes.
      *
      * @throws Exception if something goes wrong.
      */
-    public function __construct($historyFilePath, $retentionTime = null)
+    public function __construct($historyFilePath, $retentionTime = null, ?Mutex $mutex = null)
     {
         $this->historyFilePath = $historyFilePath;
         if ($retentionTime !== null) {
             $this->retentionTime = $retentionTime;
         }
+        $this->mutex = $mutex;
     }
 
     /**
@@ -147,22 +156,49 @@ class History
     /**
      * Save a new event and write it in the history file.
      *
+     * The file is re-read and written back within the critical section,
+     * so events saved by concurrent processes cannot overwrite each other,
+     * and stay consistent with datastore updates.
+     *
      * @param string $status Event key, should be defined as constant.
      * @param mixed  $id     Event item identifier (e.g. link ID).
      */
     protected function addEvent($status, $id = null)
     {
-        if ($this->history === null) {
+        $this->synchronized(function () use ($status, $id) {
             $this->initialize();
+
+            $item = [
+                'event' => $status,
+                'datetime' => new DateTime(),
+                'id' => $id !== null ? $id : '',
+            ];
+            $this->history = array_merge([$item], $this->history);
+            $this->write();
+        });
+    }
+
+    /**
+     * Wrapper applying mutex to provided function.
+     * If no mutex has been provided, or if the lock can't be acquired
+     * (e.g. some shared hosting provider), we execute the function without mutex.
+     *
+     * @see https://github.com/shaarli/Shaarli/issues/1650
+     *
+     * @param callable $function
+     */
+    protected function synchronized(callable $function): void
+    {
+        if ($this->mutex === null) {
+            $function();
+            return;
         }
 
-        $item = [
-            'event' => $status,
-            'datetime' => new DateTime(),
-            'id' => $id !== null ? $id : '',
-        ];
-        $this->history = array_merge([$item], $this->history);
-        $this->write();
+        try {
+            $this->mutex->synchronized($function);
+        } catch (LockAcquireException $exception) {
+            $function();
+        }
     }
 
     /**

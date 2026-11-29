@@ -89,7 +89,11 @@ class ContainerBuilder
 
 
         $container['history'] = function (ShaarliContainer $container): History {
-            return new History($container->conf->get('resource.history'));
+            return new History(
+                $container->conf->get('resource.history'),
+                null,
+                new FlockMutex(fopen(SHAARLI_MUTEX_FILE, 'r'), 2)
+            );
         };
 
         $container['bookmarkService'] = function (ShaarliContainer $container): BookmarkServiceInterface {

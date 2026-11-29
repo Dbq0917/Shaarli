@@ -6,6 +6,7 @@ namespace Shaarli\Bookmark;
 
 use DateTime;
 use Exception;
+use malkusch\lock\exception\LockAcquireException;
 use malkusch\lock\mutex\Mutex;
 use Shaarli\Bookmark\Exception\BookmarkNotFoundException;
 use Shaarli\Bookmark\Exception\DatastoreNotInitializedException;
@@ -56,6 +57,18 @@ class BookmarkFileService implements BookmarkServiceInterface
     /** @var Mutex */
     protected $mutex;
 
+    /** @var Bookmark[] New bookmarks waiting to be persisted by the next save(), indexed by ID */
+    protected $pendingAdds = [];
+
+    /** @var Bookmark[] Updated bookmarks waiting to be persisted by the next save(), indexed by ID */
+    protected $pendingUpdates = [];
+
+    /** @var int[] IDs of bookmarks deleted since the last save() */
+    protected $pendingDeletions = [];
+
+    /** @var string|null Snapshot of the raw datastore content as loaded by the constructor */
+    protected $baseContent;
+
     /**
      * @inheritDoc
      */
@@ -69,6 +82,7 @@ class BookmarkFileService implements BookmarkServiceInterface
         $this->conf = $conf;
         $this->history = $history;
         $this->mutex = $mutex;
+        $this->pluginManager = $pluginManager;
         $this->pageCacheManager = new PageCacheManager($this->conf->get('resource.page_cache'), $isLoggedIn);
         $this->bookmarksIO = new BookmarkIO($this->conf, $this->mutex);
         $this->isLoggedIn = $isLoggedIn;
@@ -78,6 +92,7 @@ class BookmarkFileService implements BookmarkServiceInterface
         } else {
             try {
                 $this->bookmarks = $this->bookmarksIO->read();
+                $this->baseContent = $this->bookmarksIO->getLastReadContent();
             } catch (EmptyDataStoreException | DatastoreNotInitializedException $e) {
                 $this->bookmarks = new BookmarkArray();
 
@@ -100,7 +115,6 @@ class BookmarkFileService implements BookmarkServiceInterface
             }
         }
 
-        $this->pluginManager = $pluginManager;
         $this->bookmarkFilter = new BookmarkFilter($this->bookmarks, $this->conf, $this->pluginManager);
     }
 
@@ -209,6 +223,7 @@ class BookmarkFileService implements BookmarkServiceInterface
 
         $bookmark->setUpdated(new DateTime());
         $this->bookmarks[$bookmark->getId()] = $bookmark;
+        $this->pendingUpdates[$bookmark->getId()] = $bookmark;
         if ($save === true) {
             $this->save();
             $this->history->updateLink($bookmark);
@@ -231,6 +246,7 @@ class BookmarkFileService implements BookmarkServiceInterface
         $bookmark->validate();
 
         $this->bookmarks[$bookmark->getId()] = $bookmark;
+        $this->pendingAdds[$bookmark->getId()] = $bookmark;
         if ($save === true) {
             $this->save();
             $this->history->addLink($bookmark);
@@ -265,6 +281,11 @@ class BookmarkFileService implements BookmarkServiceInterface
         }
 
         unset($this->bookmarks[$bookmark->getId()]);
+        unset(
+            $this->pendingAdds[$bookmark->getId()],
+            $this->pendingUpdates[$bookmark->getId()]
+        );
+        $this->pendingDeletions[$bookmark->getId()] = $bookmark->getId();
         if ($save === true) {
             $this->save();
             $this->history->deleteLink($bookmark);
@@ -305,6 +326,10 @@ class BookmarkFileService implements BookmarkServiceInterface
 
     /**
      * @inheritDoc
+     *
+     * The whole read-modify-write cycle is synchronized with other processes:
+     * pending changes are re-applied on a fresh copy of the datastore within
+     * the critical section, so concurrent requests cannot overwrite each other.
      */
     public function save(): void
     {
@@ -313,9 +338,126 @@ class BookmarkFileService implements BookmarkServiceInterface
             die('You are not authorized to change the database.');
         }
 
-        $this->bookmarks->reorder();
-        $this->bookmarksIO->write($this->bookmarks);
+        $this->synchronized(function () {
+            $this->mergePendingChanges();
+            $this->bookmarks->reorder();
+            $this->bookmarksIO->write($this->bookmarks);
+        });
+
+        // The datastore now matches our in-memory state: use it as the new merge base.
+        $this->baseContent = $this->bookmarksIO->getLastReadContent();
+
         $this->pageCacheManager->invalidateCaches();
+    }
+
+    /**
+     * Re-applies changes made since the last save() on a fresh copy of the datastore.
+     * Must be called within the save() critical section.
+     */
+    protected function mergePendingChanges(): void
+    {
+        if (empty($this->pendingAdds) && empty($this->pendingUpdates) && empty($this->pendingDeletions)) {
+            return;
+        }
+
+        $datastoreMissing = false;
+        try {
+            $fresh = $this->bookmarksIO->read();
+        } catch (EmptyDataStoreException | DatastoreNotInitializedException $e) {
+            $fresh = new BookmarkArray();
+            $datastoreMissing = true;
+        }
+
+        if (! $fresh instanceof BookmarkArray) {
+            // The datastore is still in legacy format: it cannot be merged safely.
+            return;
+        }
+
+        $base = null;
+        if (! empty($this->pendingUpdates) && $this->baseContent !== null) {
+            $decoded = $this->bookmarksIO->decode($this->baseContent);
+            $base = $decoded instanceof BookmarkArray ? $decoded : null;
+        }
+
+        foreach ($this->pendingAdds as $bookmark) {
+            if (isset($fresh[$bookmark->getId()])) {
+                // Another process created a bookmark with the same ID in the meantime.
+                $bookmark->setId($fresh->getNextId());
+            }
+            $fresh[$bookmark->getId()] = $bookmark;
+        }
+        foreach ($this->pendingUpdates as $id => $bookmark) {
+            if (! $datastoreMissing && ! isset($fresh[$id])) {
+                // The bookmark has been deleted by a concurrent request: the deletion wins.
+                continue;
+            }
+            if (isset($fresh[$id]) && $base !== null && isset($base[$id])) {
+                $bookmark = $this->mergeBookmarkChanges($base[$id], $bookmark, $fresh[$id]);
+            }
+            $fresh[$id] = $bookmark;
+        }
+        foreach ($this->pendingDeletions as $id) {
+            unset($fresh[$id]);
+        }
+
+        $this->bookmarks = $fresh;
+        $this->bookmarkFilter = new BookmarkFilter($this->bookmarks, $this->conf, $this->pluginManager);
+        $this->pendingAdds = [];
+        $this->pendingUpdates = [];
+        $this->pendingDeletions = [];
+    }
+
+    /**
+     * Merges a pending bookmark update with the version concurrently saved by another process.
+     *
+     * Tags are merged as a set: tags added by the current request are kept, tags it removed
+     * are removed, and concurrent tag changes made by the other process are preserved.
+     * Other fields are last-writer-wins in favor of the current request.
+     *
+     * @param Bookmark $base   The bookmark as loaded by the current request
+     * @param Bookmark $ours   The bookmark as modified by the current request
+     * @param Bookmark $theirs The bookmark as concurrently saved by another process
+     *
+     * @return Bookmark The merged bookmark
+     */
+    protected function mergeBookmarkChanges(Bookmark $base, Bookmark $ours, Bookmark $theirs): Bookmark
+    {
+        $addedTags = array_diff($ours->getTags(), $base->getTags());
+        $removedTags = array_diff($base->getTags(), $ours->getTags());
+
+        $mergedTags = array_values(array_filter(
+            $theirs->getTags(),
+            function (string $tag) use ($removedTags) {
+                return ! in_array($tag, $removedTags, true);
+            }
+        ));
+        foreach ($addedTags as $tag) {
+            if (! in_array($tag, $mergedTags, true)) {
+                $mergedTags[] = $tag;
+            }
+        }
+
+        $merged = clone $ours;
+        $merged->setTags($mergedTags);
+
+        return $merged;
+    }
+
+    /**
+     * Wrapper applying mutex to provided function.
+     * If the lock can't be acquired (e.g. some shared hosting provider), we execute the function without mutex.
+     *
+     * @see https://github.com/shaarli/Shaarli/issues/1650
+     *
+     * @param callable $function
+     */
+    protected function synchronized(callable $function): void
+    {
+        try {
+            $this->mutex->synchronized($function);
+        } catch (LockAcquireException $exception) {
+            $function();
+        }
     }
 
     /**

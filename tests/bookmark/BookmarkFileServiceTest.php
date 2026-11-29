@@ -7,6 +7,7 @@
 namespace Shaarli\Bookmark;
 
 use DateTime;
+use malkusch\lock\mutex\FlockMutex;
 use malkusch\lock\mutex\NoMutex;
 use ReflectionClass;
 use Shaarli;
@@ -1309,5 +1310,124 @@ class BookmarkFileServiceTest extends TestCase
         $method = $class->getMethod($name);
         $method->setAccessible(true);
         return $method;
+    }
+
+    /**
+     * Test that two concurrent requests performing read-modify-write cycles on the same
+     * set of bookmarks do not overwrite each other's changes, and that the history
+     * stays consistent with the final datastore content.
+     *
+     * It reproduces two admins using tag management at the same time:
+     *  - request A renames a tag on 20 bookmarks (ManageTagController)
+     *  - request B adds a tag on 5 of the same bookmarks (ShaareManageController)
+     * Both requests read the datastore before either of them saves.
+     */
+    public function testConcurrentTagUpdatesDoNotClobberEachOther(): void
+    {
+        // Datastore setup: 20 bookmarks tagged `go`.
+        $goIds = [];
+        for ($i = 0; $i < 20; $i++) {
+            $bookmark = new Bookmark();
+            $bookmark->setUrl('https://domain.tld/page' . $i);
+            $bookmark->setTitle('Bookmark ' . $i);
+            $bookmark->setTags(['go']);
+            $goIds[] = $this->privateLinkDB->add($bookmark, false)->getId();
+        }
+        $this->privateLinkDB->save();
+
+        $lockFile = 'sandbox/mutex.lock';
+        touch($lockFile);
+        $historyFile = 'sandbox/history-concurrent.php';
+        @unlink($historyFile);
+
+        // Two requests coming in at the same time: both load the same datastore content.
+        $mutexA = new FlockMutex(fopen($lockFile, 'r'), 2);
+        $mutexB = new FlockMutex(fopen($lockFile, 'r'), 2);
+        $historyA = new History($historyFile, null, $mutexA);
+        $historyB = new History($historyFile, null, $mutexB);
+        $requestA = new BookmarkFileService($this->conf, $this->pluginManager, $historyA, $mutexA, true);
+        $requestB = new BookmarkFileService($this->conf, $this->pluginManager, $historyB, $mutexB, true);
+
+        // Request A renames the tag `go` to `golang` on all 20 bookmarks (ManageTagController).
+        $searchResult = $requestA->search(['searchtags' => 'go'], BookmarkFilter::$ALL, true);
+        static::assertCount(20, $searchResult->getBookmarks());
+        foreach ($searchResult->getBookmarks() as $bookmark) {
+            $bookmark->renameTag('go', 'golang');
+            $requestA->set($bookmark, false);
+            $historyA->updateLink($bookmark);
+        }
+
+        // Request B adds the tag `star` on 5 of the same bookmarks (ShaareManageController),
+        // based on the content it loaded before request A saved anything.
+        $starIds = array_slice($goIds, 0, 5);
+        foreach ($starIds as $id) {
+            $bookmark = $requestB->get($id);
+            $bookmark->addTag('star');
+            $requestB->set($bookmark, false);
+        }
+
+        // Both requests save their changes.
+        $requestA->save();
+        $requestB->save();
+
+        // Reload the final datastore: it must contain the changes of both requests.
+        $final = new FakeBookmarkService($this->conf, $this->pluginManager, $this->history, $this->mutex, true);
+        foreach ($goIds as $id) {
+            $tags = $final->get($id)->getTags();
+            static::assertContains('golang', $tags);
+            static::assertNotContains('go', $tags);
+        }
+        foreach ($starIds as $id) {
+            static::assertContains('star', $final->get($id)->getTags());
+        }
+
+        // The history must contain all of request A's events,
+        // and stay consistent with the final datastore content.
+        $events = (new History($historyFile))->getHistory();
+        $updatedIds = [];
+        foreach ($events as $event) {
+            static::assertSame(History::UPDATED, $event['event']);
+            $updatedIds[] = (int) $event['id'];
+            static::assertContains('golang', $final->get((int) $event['id'])->getTags());
+        }
+        static::assertEqualsCanonicalizing($goIds, $updatedIds);
+    }
+
+    /**
+     * Test that a bookmark added by a request does not overwrite a bookmark
+     * concurrently added by another request with the same ID.
+     */
+    public function testConcurrentAddsDoNotClobberEachOther(): void
+    {
+        $lockFile = 'sandbox/mutex.lock';
+        touch($lockFile);
+
+        $mutexA = new FlockMutex(fopen($lockFile, 'r'), 2);
+        $mutexB = new FlockMutex(fopen($lockFile, 'r'), 2);
+        $requestA = new BookmarkFileService($this->conf, $this->pluginManager, $this->history, $mutexA, true);
+        $requestB = new BookmarkFileService($this->conf, $this->pluginManager, $this->history, $mutexB, true);
+
+        // Both requests add a bookmark based on the same datastore content: both get the same ID.
+        $bookmarkA = new Bookmark();
+        $bookmarkA->setUrl('https://domain.tld/a');
+        $bookmarkA->setTitle('Added by A');
+        $bookmarkA = $requestA->add($bookmarkA, false);
+
+        $bookmarkB = new Bookmark();
+        $bookmarkB->setUrl('https://domain.tld/b');
+        $bookmarkB->setTitle('Added by B');
+        $bookmarkB = $requestB->add($bookmarkB, false);
+
+        static::assertSame($bookmarkA->getId(), $bookmarkB->getId());
+
+        $requestA->save();
+        $requestB->save();
+
+        // Both bookmarks must exist, with distinct IDs.
+        static::assertNotSame($bookmarkA->getId(), $bookmarkB->getId());
+
+        $final = new FakeBookmarkService($this->conf, $this->pluginManager, $this->history, $this->mutex, true);
+        static::assertSame('Added by A', $final->get($bookmarkA->getId())->getTitle());
+        static::assertSame('Added by B', $final->get($bookmarkB->getId())->getTitle());
     }
 }

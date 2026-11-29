@@ -3,6 +3,7 @@
 namespace Shaarli;
 
 use DateTime;
+use malkusch\lock\mutex\FlockMutex;
 use Shaarli\Bookmark\Bookmark;
 
 class HistoryTest extends \Shaarli\TestCase
@@ -89,6 +90,30 @@ class HistoryTest extends \Shaarli\TestCase
         $this->assertEquals(History::CREATED, $actual['event']);
         $this->assertTrue(new DateTime('-2 seconds') < $actual['datetime']);
         $this->assertEquals(1, $actual['id']);
+    }
+
+    /**
+     * Test that events saved by two concurrent processes are not lost:
+     * both histories are loaded before either of them writes an event.
+     */
+    public function testConcurrentEventsDoNotClobberEachOther()
+    {
+        $lockFile = 'sandbox/mutex.lock';
+        touch($lockFile);
+
+        $historyA = new History(self::$historyFilePath, null, new FlockMutex(fopen($lockFile, 'r'), 2));
+        $historyB = new History(self::$historyFilePath, null, new FlockMutex(fopen($lockFile, 'r'), 2));
+
+        // Both processes read the history before either of them writes an event.
+        $historyA->getHistory();
+        $historyB->getHistory();
+
+        $historyA->addLink((new Bookmark())->setId(1));
+        $historyB->addLink((new Bookmark())->setId(2));
+
+        $events = (new History(self::$historyFilePath))->getHistory();
+        $this->assertCount(2, $events);
+        $this->assertEqualsCanonicalizing([1, 2], array_column($events, 'id'));
     }
 
 //    /**
