@@ -92,74 +92,69 @@ class DailyController extends ShaarliVisitorController
         $pageUrl = page_url($this->container->environment);
         $cache = $this->container->pageCacheManager->getCachePage($pageUrl, $cacheDuration);
 
-        $cached = $cache->cachedVersion();
-        if (!empty($cached)) {
-            return $response->write($cached);
-        }
+        $rssContent = $cache->readThrough(function () use ($type, $pageUrl): string {
+            $days = [];
+            $format = DailyPageHelper::getFormatByType($type);
+            $length = DailyPageHelper::getRssLengthByType($type);
+            foreach ($this->container->bookmarkService->search()->getBookmarks() as $bookmark) {
+                $day = $bookmark->getCreated()->format($format);
 
-        $days = [];
-        $format = DailyPageHelper::getFormatByType($type);
-        $length = DailyPageHelper::getRssLengthByType($type);
-        foreach ($this->container->bookmarkService->search()->getBookmarks() as $bookmark) {
-            $day = $bookmark->getCreated()->format($format);
+                // Stop iterating after DAILY_RSS_NB_DAYS entries
+                if (count($days) === $length && !isset($days[$day])) {
+                    break;
+                }
 
-            // Stop iterating after DAILY_RSS_NB_DAYS entries
-            if (count($days) === $length && !isset($days[$day])) {
-                break;
+                $days[$day][] = $bookmark;
             }
 
-            $days[$day][] = $bookmark;
-        }
+            // Build the RSS feed.
+            $indexUrl = escape(index_url($this->container->environment));
 
-        // Build the RSS feed.
-        $indexUrl = escape(index_url($this->container->environment));
+            $formatter = $this->container->formatterFactory->getFormatter();
+            $formatter->addContextData('index_url', $indexUrl);
 
-        $formatter = $this->container->formatterFactory->getFormatter();
-        $formatter->addContextData('index_url', $indexUrl);
+            $dataPerDay = [];
 
-        $dataPerDay = [];
+            /** @var Bookmark[] $bookmarks */
+            foreach ($days as $day => $bookmarks) {
+                $dayDateTime = DailyPageHelper::extractRequestedDateTime($type, (string) $day);
+                $endDateTime = DailyPageHelper::getEndDateTimeByType($type, $dayDateTime);
 
-        /** @var Bookmark[] $bookmarks */
-        foreach ($days as $day => $bookmarks) {
-            $dayDateTime = DailyPageHelper::extractRequestedDateTime($type, (string) $day);
-            $endDateTime = DailyPageHelper::getEndDateTimeByType($type, $dayDateTime);
+                // We only want the RSS entry to be published when the period is over.
+                if (new DateTime() < $endDateTime) {
+                    continue;
+                }
 
-            // We only want the RSS entry to be published when the period is over.
-            if (new DateTime() < $endDateTime) {
-                continue;
-            }
+                $dataPerDay[$day] = [
+                    'date' => $endDateTime,
+                    'date_rss' => $endDateTime->format(DateTime::RSS),
+                    'date_human' => DailyPageHelper::getDescriptionByType($type, $dayDateTime, false),
+                    'absolute_url' => $indexUrl . 'daily?' . $type . '=' . $day,
+                    'links' => [],
+                ];
 
-            $dataPerDay[$day] = [
-                'date' => $endDateTime,
-                'date_rss' => $endDateTime->format(DateTime::RSS),
-                'date_human' => DailyPageHelper::getDescriptionByType($type, $dayDateTime, false),
-                'absolute_url' => $indexUrl . 'daily?' . $type . '=' . $day,
-                'links' => [],
-            ];
+                foreach ($bookmarks as $key => $bookmark) {
+                    $dataPerDay[$day]['links'][$key] = $formatter->format($bookmark);
 
-            foreach ($bookmarks as $key => $bookmark) {
-                $dataPerDay[$day]['links'][$key] = $formatter->format($bookmark);
-
-                // Make permalink URL absolute
-                if ($bookmark->isNote()) {
-                    $dataPerDay[$day]['links'][$key]['url'] = rtrim($indexUrl, '/') . $bookmark->getUrl();
+                    // Make permalink URL absolute
+                    if ($bookmark->isNote()) {
+                        $dataPerDay[$day]['links'][$key]['url'] = rtrim($indexUrl, '/') . $bookmark->getUrl();
+                    }
                 }
             }
-        }
 
-        $this->assignAllView([
-            'title' => $this->container->conf->get('general.title', 'Shaarli'),
-            'index_url' => $indexUrl,
-            'page_url' => $pageUrl,
-            'hide_timestamps' => $this->container->conf->get('privacy.hide_timestamps', false),
-            'days' => $dataPerDay,
-            'type' => $type,
-            'localizedType' => $this->translateType($type),
-        ]);
+            $this->assignAllView([
+                'title' => $this->container->conf->get('general.title', 'Shaarli'),
+                'index_url' => $indexUrl,
+                'page_url' => $pageUrl,
+                'hide_timestamps' => $this->container->conf->get('privacy.hide_timestamps', false),
+                'days' => $dataPerDay,
+                'type' => $type,
+                'localizedType' => $this->translateType($type),
+            ]);
 
-        $rssContent = $this->render(TemplatePage::DAILY_RSS);
-
-        $cache->cache($rssContent);
+            return $this->render(TemplatePage::DAILY_RSS);
+        });
 
         return $response->write($rssContent);
     }

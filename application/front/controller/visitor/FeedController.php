@@ -32,26 +32,23 @@ class FeedController extends ShaarliVisitorController
         $pageUrl = page_url($this->container->environment);
         $cache = $this->container->pageCacheManager->getCachePage($pageUrl);
 
-        $cached = $cache->cachedVersion();
-        if (!empty($cached)) {
-            return $response->write($cached);
-        }
+        $content = $cache->readThrough(function () use ($feedType, $request): string {
+            // Generate data.
+            $this->container->feedBuilder->setLocale(strtolower(get_locale(LC_COLLATE)));
+            $this->container->feedBuilder->setHideDates(
+                $this->container->conf->get('privacy.hide_timestamps', false)
+            );
+            $this->container->feedBuilder->setUsePermalinks(
+                null !== $request->getParam('permalinks') || !$this->container->conf->get('feed.rss_permalinks')
+            );
 
-        // Generate data.
-        $this->container->feedBuilder->setLocale(strtolower(get_locale(LC_COLLATE)));
-        $this->container->feedBuilder->setHideDates($this->container->conf->get('privacy.hide_timestamps', false));
-        $this->container->feedBuilder->setUsePermalinks(
-            null !== $request->getParam('permalinks') || !$this->container->conf->get('feed.rss_permalinks')
-        );
+            $data = $this->container->feedBuilder->buildData($feedType, $request->getParams());
 
-        $data = $this->container->feedBuilder->buildData($feedType, $request->getParams());
+            $this->executePageHooks('render_feed', $data, 'feed.' . $feedType);
+            $this->assignAllView($data);
 
-        $this->executePageHooks('render_feed', $data, 'feed.' . $feedType);
-        $this->assignAllView($data);
-
-        $content = $this->render('feed.' . $feedType);
-
-        $cache->cache($content);
+            return $this->render('feed.' . $feedType);
+        });
 
         return $response->write($content);
     }

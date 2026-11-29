@@ -19,6 +19,7 @@ class FeedControllerTest extends TestCase
     public function setUp(): void
     {
         $this->createContainer();
+        $this->useRealPageCacheManager();
 
         $this->container->feedBuilder = $this->createMock(FeedBuilder::class);
 
@@ -147,5 +148,56 @@ class FeedControllerTest extends TestCase
         static::assertStringContainsString('application/atom', $result->getHeader('Content-Type')[0]);
         static::assertSame('feed.atom', (string) $result->getBody());
         static::assertSame('data', $assignedVariables['content']);
+    }
+
+    /**
+     * A cache invalidation happening while the feed is being generated must
+     * not let the outdated result resurrect the purged cache (regression test).
+     */
+    public function testRssInvalidationDuringRebuildDoesNotResurrectStaleCache(): void
+    {
+        $request = $this->createMock(Request::class);
+        $response = new Response();
+
+        $assignedVariables = [];
+        $this->assignTemplateVars($assignedVariables);
+        $this->container->feedBuilder->method('buildData')->willReturn(['content' => 'data']);
+
+        $pageUrl = page_url($this->container->environment);
+        $cacheFile = 'sandbox/front-controller-pagecache/' . sha1($pageUrl) . '.cache';
+
+        // Simulate a cache entry left by a previous (still valid) generation.
+        $this->container->pageCacheManager->getCachePage($pageUrl)->cache('old feed content');
+        static::assertFileExists($cacheFile);
+
+        // A bookmark is saved before the next feed request: the existing cache
+        // is purged and the invalidation generation is bumped.
+        $this->container->pageCacheManager->invalidateCaches();
+        static::assertFileNotExists($cacheFile);
+
+        // While the feed is being rebuilt, another save invalidates the cache.
+        $invalidationsLeft = 1;
+        $this->container->feedBuilder
+            ->method('setLocale')
+            ->willReturnCallback(function () use (&$invalidationsLeft): void {
+                if ($invalidationsLeft > 0) {
+                    $this->container->pageCacheManager->invalidateCaches();
+                    $invalidationsLeft--;
+                }
+            })
+        ;
+
+        $rebuiltResponse = $this->controller->rss($request, $response);
+
+        // The response is still served, but the result generated before the
+        // invalidation is not written back to the cache.
+        static::assertSame('feed.rss', (string) $rebuiltResponse->getBody());
+        static::assertFileNotExists($cacheFile);
+
+        // The following request regenerates a fresh feed and caches it again.
+        $freshResponse = $this->controller->rss($request, new Response());
+        static::assertSame('feed.rss', (string) $freshResponse->getBody());
+        static::assertFileExists($cacheFile);
+        static::assertSame('feed.rss', file_get_contents($cacheFile));
     }
 }

@@ -119,4 +119,22 @@ trait FrontControllerMockHelper
      * Force to be used in PHPUnit context.
      */
     abstract protected function isInTestsContext(): bool;
+
+    /**
+     * Replace the mocked cache manager with a real one backed by an isolated
+     * sandbox directory, for tests exercising the actual page cache behavior.
+     */
+    protected function useRealPageCacheManager(
+        string $directory = 'sandbox/front-controller-pagecache'
+    ): PageCacheManager {
+        if (!is_dir($directory)) {
+            mkdir($directory, 0700, true);
+        }
+        array_map('unlink', glob($directory . '/*') ?: []);
+
+        $cacheManager = new PageCacheManager($directory, false);
+        $this->container->pageCacheManager = $cacheManager;
+
+        return $cacheManager;
+    }
 }

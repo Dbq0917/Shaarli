@@ -6,7 +6,6 @@ namespace Shaarli\Front\Controller\Visitor;
 
 use Shaarli\Bookmark\Bookmark;
 use Shaarli\Bookmark\SearchResult;
-use Shaarli\Feed\CachedPage;
 use Shaarli\TestCase;
 use Slim\Http\Request;
 use Slim\Http\Response;
@@ -21,6 +20,7 @@ class DailyControllerTest extends TestCase
     public function setUp(): void
     {
         $this->createContainer();
+        $this->useRealPageCacheManager();
 
         $this->controller = new DailyController($this->container);
         DailyController::$DAILY_RSS_NB_DAYS = 2;
@@ -360,16 +360,6 @@ class DailyControllerTest extends TestCase
             ])
         );
 
-        $this->container->pageCacheManager
-            ->expects(static::once())
-            ->method('getCachePage')
-            ->willReturnCallback(function (): CachedPage {
-                $cachedPage = $this->createMock(CachedPage::class);
-                $cachedPage->expects(static::once())->method('cache')->with('dailyrss');
-
-                return $cachedPage;
-            });
-
         // Save RainTPL assigned variables
         $assignedVariables = [];
         $this->assignTemplateVars($assignedVariables);
@@ -424,6 +414,15 @@ class DailyControllerTest extends TestCase
         static::assertSame(4, $day['links'][0]['id']);
         static::assertSame('http://domain.tld/4', $day['links'][0]['url']);
         static::assertEquals($dates[2], $day['links'][0]['created']);
+
+        // The generated feed is stored in the page cache.
+        $cache = $this->container->pageCacheManager->getCachePage(
+            page_url($this->container->environment),
+            \Shaarli\Helper\DailyPageHelper::getCacheDatePeriodByType(
+                \Shaarli\Helper\DailyPageHelper::extractRequestedType($request)
+            )
+        );
+        static::assertSame('dailyrss', $cache->cachedVersion());
     }
 
     /**
@@ -434,12 +433,13 @@ class DailyControllerTest extends TestCase
         $request = $this->createMock(Request::class);
         $response = new Response();
 
-        $this->container->pageCacheManager->method('getCachePage')->willReturnCallback(function (): CachedPage {
-            $cachedPage = $this->createMock(CachedPage::class);
-            $cachedPage->method('cachedVersion')->willReturn('this is cache!');
-
-            return $cachedPage;
-        });
+        $cache = $this->container->pageCacheManager->getCachePage(
+            page_url($this->container->environment),
+            \Shaarli\Helper\DailyPageHelper::getCacheDatePeriodByType(
+                \Shaarli\Helper\DailyPageHelper::extractRequestedType($request)
+            )
+        );
+        $cache->cache('this is cache!');
 
         $this->container->bookmarkService->expects(static::never())->method('search');
 
